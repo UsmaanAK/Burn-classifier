@@ -1,0 +1,197 @@
+import os
+import tensorflow as tf
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from collections import Counter
+from tensorflow.keras import layers, models
+from tensorflow.keras.callbacks import Callback, EarlyStopping, ReduceLROnPlateau
+from tensorflow.keras.applications.vgg16 import VGG16, preprocess_input
+from tensorflow.keras.optimizers import Adam
+from sklearn.metrics import classification_report, confusion_matrix, accuracy_score, f1_score, precision_score, recall_score
+from sklearn.utils import class_weight
+
+# -------------------------------
+# Config
+# -------------------------------
+IMAGE_SIZE = (224, 224)
+BATCH_SIZE = 32
+EPOCHS = 25
+base_path = r"C:\Users\HP\Desktop\project2\skin burn dataset"
+SAVE_PATH = r"C:\Users\HP\Desktop\project2\skin_burn_classifier_vgg16_model_v3"
+
+# -------------------------------
+# Dataset functions
+# -------------------------------
+def load_image_label_pairs(folder):
+    folder_path = os.path.join(base_path, folder)
+    label_names = sorted([d for d in os.listdir(folder_path) if os.path.isdir(os.path.join(folder_path, d))])
+    label_map = {name: idx for idx, name in enumerate(label_names)}
+    print(f"Label mapping for '{folder}': {label_map}")
+    image_label_pairs = []
+    for label_str in label_names:
+        label_dir = os.path.join(folder_path, label_str)
+        for f in os.listdir(label_dir):
+            if f.lower().endswith(".jpg"):
+                image_label_pairs.append((os.path.join(label_dir, f), label_map[label_str]))
+    return image_label_pairs
+
+def load_image_and_label(image_path, label):
+    image = tf.io.read_file(image_path)
+    image = tf.image.decode_jpeg(image, channels=3)
+    image = tf.image.resize(image, IMAGE_SIZE)
+    image = preprocess_input(image)
+    image = data_augmentation(image)
+    return image, label
+
+def make_dataset(data, augment=True):
+    paths, labels = zip(*data)
+    ds = tf.data.Dataset.from_tensor_slices((list(paths), list(labels)))
+    ds = ds.map(load_image_and_label, num_parallel_calls=tf.data.AUTOTUNE)
+    if augment:
+        ds = ds.shuffle(1000)
+    return ds.batch(BATCH_SIZE).prefetch(tf.data.AUTOTUNE)
+
+# -------------------------------
+# Data loading
+# -------------------------------
+train_data = load_image_label_pairs("train")
+val_data = load_image_label_pairs("valid")
+print("Class distribution:", Counter([y for _, y in train_data]))
+
+data_augmentation = tf.keras.Sequential([
+    layers.RandomFlip("horizontal"),
+    layers.RandomRotation(0.2),
+    layers.RandomZoom(0.2),
+    layers.RandomContrast(0.2),
+    layers.RandomBrightness(0.1)
+])
+
+train_ds = make_dataset(train_data)
+val_ds = make_dataset(val_data, augment=False)
+
+# -------------------------------
+# Class weights
+# -------------------------------
+y_train = np.array([y for _, y in train_data])
+weights = class_weight.compute_class_weight(class_weight="balanced", classes=np.unique(y_train), y=y_train)
+class_weights = dict(enumerate(weights))
+print("Class weights:", class_weights)
+
+# -------------------------------
+# Model setup
+# -------------------------------
+base_model = VGG16(weights="imagenet", include_top=False, input_shape=(224,224,3))
+for layer in base_model.layers[:-8]:
+    layer.trainable = False
+
+model = models.Sequential([
+    base_model,
+    layers.Flatten(),
+    layers.Dense(256, activation='relu'),
+    layers.Dropout(0.3),
+    layers.Dense(64, activation='relu'),
+    layers.Dense(len(set(y_train)), activation='softmax')
+])
+
+model.compile(
+    optimizer=Adam(learning_rate=1e-5),
+    loss='sparse_categorical_crossentropy',
+    metrics=['accuracy']
+)
+
+model.summary()
+
+# -------------------------------
+# Custom Callback for F1, Precision, Recall
+# -------------------------------
+class MetricsCallback(Callback):
+    def on_epoch_end(self, epoch, logs=None):
+        val_labels = np.concatenate([y for _, y in val_ds], axis=0)
+        val_preds_probs = self.model.predict(val_ds, verbose=0)
+        val_preds = np.argmax(val_preds_probs, axis=1)
+        
+        prec = precision_score(val_labels, val_preds, average='macro', zero_division=0)
+        rec = recall_score(val_labels, val_preds, average='macro', zero_division=0)
+        f1 = f1_score(val_labels, val_preds, average='macro', zero_division=0)
+
+        logs['val_precision'] = prec
+        logs['val_recall'] = rec
+        logs['val_f1'] = f1
+        print(f" — val_f1: {f1:.4f} — val_precision: {prec:.4f} — val_recall: {rec:.4f}")
+
+# -------------------------------
+# Callbacks
+# -------------------------------
+early_stop = EarlyStopping(monitor='val_loss', patience=5, restore_best_weights=True)
+lr_reduce = ReduceLROnPlateau(monitor='val_loss', factor=0.3, patience=3, verbose=1, min_lr=1e-6)
+metrics_callback = MetricsCallback()
+
+# -------------------------------
+# Training
+# -------------------------------
+history = model.fit(
+    train_ds,
+    validation_data=val_ds,
+    epochs=EPOCHS,
+    class_weight=class_weights,
+    callbacks=[early_stop, lr_reduce, metrics_callback]
+)
+
+# -------------------------------
+# Save model
+# -------------------------------
+model.save(SAVE_PATH)
+print(f" Model saved to {SAVE_PATH}")
+
+# -------------------------------
+# Metrics Visualization
+# -------------------------------
+plt.figure(figsize=(10,5))
+plt.plot(history.history['accuracy'], label='Train Accuracy')
+plt.plot(history.history['val_accuracy'], label='Val Accuracy')
+plt.title('Accuracy')
+plt.xlabel('Epoch')
+plt.ylabel('Accuracy')
+plt.legend()
+plt.show()
+
+plt.figure(figsize=(10,5))
+plt.plot(history.history['loss'], label='Train Loss')
+plt.plot(history.history['val_loss'], label='Val Loss')
+plt.title('Loss')
+plt.xlabel('Epoch')
+plt.ylabel('Loss')
+plt.legend()
+plt.show()
+
+if 'val_f1' in history.history:
+    plt.figure(figsize=(10,5))
+    plt.plot(history.history['val_f1'], label='Validation F1')
+    plt.plot(history.history['val_precision'], label='Validation Precision')
+    plt.plot(history.history['val_recall'], label='Validation Recall')
+    plt.title('F1 / Precision / Recall per Epoch')
+    plt.xlabel('Epoch')
+    plt.ylabel('Score')
+    plt.legend()
+    plt.show()
+
+# -------------------------------
+# Final Evaluation on Validation
+# -------------------------------
+val_labels = np.concatenate([y for _, y in val_ds], axis=0)
+val_preds_probs = model.predict(val_ds)
+val_preds = np.argmax(val_preds_probs, axis=1)
+label_names = sorted(os.listdir(os.path.join(base_path, 'valid')))
+
+print("\n📊 Classification Report:")
+print(classification_report(val_labels, val_preds, target_names=label_names))
+print(f" Final Validation Accuracy: {accuracy_score(val_labels, val_preds)*100:.2f}%")
+
+cm = confusion_matrix(val_labels, val_preds)
+plt.figure(figsize=(6,5))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', xticklabels=label_names, yticklabels=label_names)
+plt.xlabel('Predicted')
+plt.ylabel('True')
+plt.title('Confusion Matrix')
+plt.show()

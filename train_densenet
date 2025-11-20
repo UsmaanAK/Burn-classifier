@@ -1,0 +1,286 @@
+import os
+import numpy as np
+import tensorflow as tf
+from tensorflow.keras import layers, models
+from tensorflow.keras.callbacks import (
+    ModelCheckpoint, EarlyStopping, ReduceLROnPlateau, CSVLogger
+)
+from tensorflow.keras.applications import DenseNet121
+from tensorflow.keras.applications.densenet import preprocess_input
+from tensorflow.keras.optimizers import Adam
+from sklearn.utils import class_weight
+from sklearn.metrics import precision_score, recall_score, f1_score, accuracy_score, classification_report, confusion_matrix
+import matplotlib.pyplot as plt
+import seaborn as sns
+from collections import Counter
+import pandas as pd
+import warnings
+warnings.simplefilter("ignore")
+
+# ---------------------------
+# CONFIG
+# ---------------------------
+BASE_PATH = r"C:\Users\HP\Desktop\project2\skin burn dataset"  
+SAVE_DIR = r"C:\Users\HP\Desktop\project2\skin_burn_classifier_densenet_v1"
+os.makedirs(SAVE_DIR, exist_ok=True)
+
+IMAGE_SIZE = (224, 224)
+BATCH_SIZE = 16               
+INITIAL_EPOCHS = 8            
+FINETUNE_EPOCHS = 20         
+TOTAL_EPOCHS = INITIAL_EPOCHS + FINETUNE_EPOCHS
+
+AUTOTUNE = tf.data.AUTOTUNE
+SEED = 42
+
+
+def get_label_names(folder):
+    folder_path = os.path.join(BASE_PATH, folder)
+    names = sorted([d for d in os.listdir(folder_path) if os.path.isdir(os.path.join(folder_path, d))])
+    return names
+
+def list_image_label_pairs(folder):
+    folder_path = os.path.join(BASE_PATH, folder)
+    label_names = get_label_names(folder)
+    label_map = {name: idx for idx, name in enumerate(label_names)}
+    pairs = []
+    for name in label_names:
+        dirpath = os.path.join(folder_path, name)
+        for fname in os.listdir(dirpath):
+            if fname.lower().endswith(('.jpg', '.jpeg', '.png')):
+                pairs.append((os.path.join(dirpath, fname), label_map[name]))
+    return pairs, label_names
+
+train_pairs, label_names = list_image_label_pairs("train")
+val_pairs, _ = list_image_label_pairs("valid")
+
+print("Label names:", label_names)
+print("Train class distribution:", Counter([lab for _, lab in train_pairs]))
+print("Val class distribution:", Counter([lab for _, lab in val_pairs]))
+
+
+data_augmentation = tf.keras.Sequential([
+    layers.RandomFlip("horizontal"),
+    layers.RandomRotation(0.2),
+    layers.RandomZoom(0.2),
+    layers.RandomContrast(0.15),
+    layers.RandomBrightness(0.1)
+])
+
+def read_and_preprocess(path, label, augment=False):
+    img = tf.io.read_file(path)
+    img = tf.image.decode_jpeg(img, channels=3)
+    img = tf.image.resize(img, IMAGE_SIZE)
+    img = tf.cast(img, tf.float32)
+    if augment:
+        img = data_augmentation(img)
+    img = preprocess_input(img) 
+    return img, label
+
+def make_dataset(pairs, batch_size=BATCH_SIZE, shuffle=True, augment=False):
+    paths = [p for p, _ in pairs]
+    labels = [l for _, l in pairs]
+    ds = tf.data.Dataset.from_tensor_slices((paths, labels))
+    if shuffle:
+        ds = ds.shuffle(len(paths), seed=SEED)
+    ds = ds.map(lambda p, l: read_and_preprocess(p, l, augment=augment), num_parallel_calls=AUTOTUNE)
+    ds = ds.batch(batch_size).prefetch(AUTOTUNE)
+    return ds
+
+train_ds = make_dataset(train_pairs, augment=True, shuffle=True)
+val_ds = make_dataset(val_pairs, augment=False, shuffle=False)
+
+y_train = np.array([lab for _, lab in train_pairs])
+classes = np.unique(y_train)
+cw = class_weight.compute_class_weight(class_weight='balanced', classes=classes, y=y_train)
+class_weights = dict(enumerate(cw))
+print("Class weights:", class_weights)
+
+
+base_model = DenseNet121(weights='imagenet', include_top=False, input_shape=(*IMAGE_SIZE, 3))
+base_model.trainable = False  
+
+inputs = layers.Input(shape=(*IMAGE_SIZE, 3))
+x = base_model(inputs, training=False)
+x = layers.GlobalAveragePooling2D()(x)
+x = layers.BatchNormalization()(x)
+x = layers.Dense(256, activation='relu')(x)
+x = layers.BatchNormalization()(x)
+x = layers.Dropout(0.4)(x)
+x = layers.Dense(64, activation='relu')(x)
+x = layers.Dropout(0.3)(x)
+outputs = layers.Dense(len(label_names), activation='softmax')(x)
+
+model = models.Model(inputs, outputs, name="densenet121_burns")
+optimizer = Adam(learning_rate=1e-4)
+model.compile(optimizer=optimizer, loss='sparse_categorical_crossentropy', metrics=['accuracy'])
+model.summary()
+
+
+checkpoint_path = os.path.join(SAVE_DIR, "best_model.h5")
+checkpoint_cb = ModelCheckpoint(checkpoint_path, monitor='val_loss', save_best_only=True, verbose=1)
+early_stop_cb = EarlyStopping(monitor='val_loss', patience=8, restore_best_weights=True, verbose=1)
+reduce_lr_cb = ReduceLROnPlateau(monitor='val_loss', factor=0.2, patience=3, min_lr=1e-7, verbose=1)
+csv_log_path = os.path.join(SAVE_DIR, "training_log.csv")
+csv_logger = CSVLogger(csv_log_path)
+
+
+class ValMetricsCallback(tf.keras.callbacks.Callback):
+    def __init__(self, val_ds, label_names):
+        super().__init__()
+        self.val_ds = val_ds
+        self.label_names = label_names
+        self.history = []
+
+    def on_epoch_end(self, epoch, logs=None):
+        # gather labels and preds
+        y_true = []
+        y_pred = []
+        y_probs = []
+        for x_batch, y_batch in self.val_ds:
+            probs = self.model.predict(x_batch, verbose=0)
+            preds = np.argmax(probs, axis=1)
+            y_true.extend(y_batch.numpy().tolist())
+            y_pred.extend(preds.tolist())
+            y_probs.extend(probs.tolist())
+        y_true = np.array(y_true)
+        y_pred = np.array(y_pred)
+
+        prec = precision_score(y_true, y_pred, average='macro', zero_division=0)
+        rec = recall_score(y_true, y_pred, average='macro', zero_division=0)
+        f1 = f1_score(y_true, y_pred, average='macro', zero_division=0)
+        acc = accuracy_score(y_true, y_pred)
+
+     
+        logs = logs or {}
+        logs['val_precision'] = prec
+        logs['val_recall'] = rec
+        logs['val_f1'] = f1
+        logs['val_acc_real'] = acc
+
+        self.history.append({
+            'epoch': epoch + 1,
+            'val_precision': prec,
+            'val_recall': rec,
+            'val_f1': f1,
+            'val_accuracy': acc
+        })
+        print(f" — val_f1: {f1:.4f} — val_precision: {prec:.4f} — val_recall: {rec:.4f} — val_acc: {acc:.4f}")
+
+val_metrics_cb = ValMetricsCallback(val_ds, label_names)
+
+
+history_head = model.fit(
+    train_ds,
+    validation_data=val_ds,
+    epochs=INITIAL_EPOCHS,
+    class_weight=class_weights,
+    callbacks=[checkpoint_cb, early_stop_cb, reduce_lr_cb, csv_logger, val_metrics_cb]
+)
+
+
+unfreeze_at = -50   
+for layer in base_model.layers[unfreeze_at:]:
+    layer.trainable = True
+
+
+optimizer_finetune = Adam(learning_rate=1e-5)
+model.compile(optimizer=optimizer_finetune, loss='sparse_categorical_crossentropy', metrics=['accuracy'])
+model.summary()
+
+history_finetune = model.fit(
+    train_ds,
+    validation_data=val_ds,
+    epochs=TOTAL_EPOCHS,
+    initial_epoch=history_head.epoch[-1] + 1,
+    class_weight=class_weights,
+    callbacks=[checkpoint_cb, early_stop_cb, reduce_lr_cb, csv_logger, val_metrics_cb]
+)
+
+
+def merge_histories(h1, h2):
+    h = {}
+    for k, v in h1.history.items():
+        h[k] = v.copy()
+    for k, v in h2.history.items():
+        h.setdefault(k, []).extend(v)
+    return h
+
+history = merge_histories(history_head, history_finetune)
+
+
+final_save_path = os.path.join(SAVE_DIR, "final_saved_model")
+model.save(final_save_path, include_optimizer=False)
+print("Saved final model to:", final_save_path)
+
+df_log = pd.read_csv(csv_log_path)
+print("Training log head:\n", df_log.head())
+
+# plot accuracy & loss
+plt.figure(figsize=(10,4))
+plt.plot(history['accuracy'], label='train_acc')
+plt.plot(history['val_accuracy'], label='val_acc')
+plt.title('Accuracy')
+plt.xlabel('Epoch')
+plt.ylabel('Accuracy')
+plt.legend()
+plt.grid(True)
+plt.savefig(os.path.join(SAVE_DIR, "accuracy.png"))
+plt.show()
+
+plt.figure(figsize=(10,4))
+plt.plot(history['loss'], label='train_loss')
+plt.plot(history['val_loss'], label='val_loss')
+plt.title('Loss')
+plt.xlabel('Epoch')
+plt.ylabel('Loss')
+plt.legend()
+plt.grid(True)
+plt.savefig(os.path.join(SAVE_DIR, "loss.png"))
+plt.show()
+
+
+if {'val_precision','val_recall','val_f1'}.issubset(df_log.columns):
+    plt.figure(figsize=(10,5))
+    plt.plot(df_log['val_precision'], label='val_precision')
+    plt.plot(df_log['val_recall'], label='val_recall')
+    plt.plot(df_log['val_f1'], label='val_f1')
+    plt.title('Validation Precision / Recall / F1 per epoch')
+    plt.xlabel('Epoch')
+    plt.ylabel('Score')
+    plt.legend()
+    plt.grid(True)
+    plt.savefig(os.path.join(SAVE_DIR, "val_prf.png"))
+    plt.show()
+
+y_true = []
+y_pred = []
+y_prob = []
+for x_batch, y_batch in val_ds:
+    probs = model.predict(x_batch, verbose=0)
+    preds = np.argmax(probs, axis=1)
+    y_true.extend(y_batch.numpy().tolist())
+    y_pred.extend(preds.tolist())
+    y_prob.extend(probs.tolist())
+
+y_true = np.array(y_true)
+y_pred = np.array(y_pred)
+
+print("\nClassification Report:")
+print(classification_report(y_true, y_pred, target_names=label_names, zero_division=0))
+
+cm = confusion_matrix(y_true, y_pred)
+plt.figure(figsize=(6,5))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', xticklabels=label_names, yticklabels=label_names)
+plt.xlabel('Predicted')
+plt.ylabel('True')
+plt.title('Confusion Matrix (Validation)')
+plt.savefig(os.path.join(SAVE_DIR, "confusion_matrix.png"))
+plt.show()
+
+if len(val_metrics_cb.history) > 0:
+    df_metrics = pd.DataFrame(val_metrics_cb.history)
+    df_metrics.to_csv(os.path.join(SAVE_DIR, "val_metrics_per_epoch.csv"), index=False)
+    print("Saved per-epoch validation metrics to", os.path.join(SAVE_DIR, "val_metrics_per_epoch.csv"))
+
+print("Training complete. All artifacts saved to:", SAVE_DIR)

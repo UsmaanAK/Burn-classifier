@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.py.class
+
+# Virtual environments
+.venv/
+env/
+ENV/
+venv/
+
+# IDEs
+.vscode/
+.idea/
+*.sublime-workspace
+*.sublime-project
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Logs and outputs
+*.log
+*.csv
+training_log.csv
+*.png
+*.jpg
+*.jpeg
+
+# Model artifacts
+*.h5
+*.ckpt
+/saved_model/
+*/final_saved_model/
+
+# Secrets
+.env
+.env.*
+secrets.*
+
+# Large dataset folders (do not commit dataset into repo)
+data/
+dataset/
+*/dataset/
+
+# Windows specific
+desktop.ini
+
+# Test predictions (if generated locally you may want to keep, but it's included here as an example)
+# Uncomment to ignore local predictions
+# test_predictions.txt
